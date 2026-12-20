@@ -52,6 +52,12 @@ class RateLimiter {
 object Stats {
     val down = AtomicLong(0)
     val up = AtomicLong(0)
+    val pkts = AtomicLong(0)
+    val tcpTotal = AtomicLong(0)
+    val tcpFail = AtomicLong(0)
+    val udpTotal = AtomicLong(0)
+    @Volatile
+    var lastError = ""
     @Volatile
     var startTime = 0L
     val dlLimit = RateLimiter()
@@ -60,7 +66,21 @@ object Stats {
     fun reset() {
         down.set(0)
         up.set(0)
+        pkts.set(0)
+        tcpTotal.set(0)
+        tcpFail.set(0)
+        udpTotal.set(0)
+        lastError = ""
         startTime = System.currentTimeMillis()
+    }
+}
+
+object Fmt {
+    fun bytes(b: Long): String = when {
+        b < 1024 -> "$b B"
+        b < 1024L * 1024 -> "%.1f KB".format(b / 1024.0)
+        b < 1024L * 1024 * 1024 -> "%.2f MB".format(b / (1024.0 * 1024.0))
+        else -> "%.2f GB".format(b / (1024.0 * 1024.0 * 1024.0))
     }
 }
 

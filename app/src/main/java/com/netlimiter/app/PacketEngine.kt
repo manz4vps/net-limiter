@@ -9,9 +9,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
-import java.nio.ByteBuffer
-import java.nio.channels.SocketChannel
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -76,17 +75,25 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
 
     private fun readLoop() {
         val buf = ByteArray(32767)
+        var errors = 0
         while (alive) {
             val n = try {
                 input.read(buf)
             } catch (e: Exception) {
-                break
+                if (!alive) break
+                Stats.lastError = "tun read: ${e.message}"
+                if (++errors > 100) break
+                try { Thread.sleep(20) } catch (e2: InterruptedException) { break }
+                continue
             }
             if (n < 0) break
             if (n < 20) continue
+            errors = 0
+            Stats.pkts.incrementAndGet()
             try {
                 handle(buf, n)
             } catch (e: Exception) {
+                Stats.lastError = "handle: ${e.javaClass.simpleName} ${e.message}"
             }
         }
     }
@@ -139,6 +146,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         if ((flags and SYN) != 0 && (flags and ACK) == 0) {
             if (!tcp.containsKey(key)) {
                 val c = TcpConn(key, src, sp, dst, dp, seq)
+                Stats.tcpTotal.incrementAndGet()
                 tcp[key] = c
                 pool.execute { c.open() }
             }
@@ -177,7 +185,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private var finSent = false
         private val up = LinkedBlockingQueue<ByteArray>()
         private val closedFlag = AtomicBoolean(false)
-        private var ch: SocketChannel? = null
+        private var sock: Socket? = null
 
         @Volatile
         var lastActive = System.currentTimeMillis()
@@ -195,30 +203,33 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private fun sendAck() = send(ACK, null, 0, 0)
 
         fun open() {
-            val c = try {
-                val x = SocketChannel.open()
+            val s = try {
+                val x = Socket()
                 try {
-                    if (!vpn.protect(x.socket())) throw IOException("protect gagal")
-                    x.socket().connect(InetSocketAddress(InetAddress.getByAddress(sIp), sPort), 8000)
-                    x.socket().tcpNoDelay = true
+                    x.bind(null)
+                    if (!vpn.protect(x)) throw IOException("protect gagal")
+                    x.tcpNoDelay = true
+                    x.connect(InetSocketAddress(InetAddress.getByAddress(sIp), sPort), 8000)
                 } catch (e: Exception) {
                     try { x.close() } catch (e2: Exception) { }
                     throw e
                 }
                 x
             } catch (e: Exception) {
+                Stats.tcpFail.incrementAndGet()
+                Stats.lastError = "${ipStr(sIp)}:$sPort ${e.javaClass.simpleName} ${e.message}"
                 send(RST or ACK, null, 0, 0)
                 close()
                 return
             }
-            ch = c
+            sock = s
             if (closed) {
-                try { c.close() } catch (e: Exception) { }
+                try { s.close() } catch (e: Exception) { }
                 return
             }
             send(SYN or ACK, null, 0, 0, true)
-            pool.execute { reader(c) }
-            pool.execute { writer(c) }
+            pool.execute { reader(s) }
+            pool.execute { writer(s) }
         }
 
         private fun waitWindow() {
@@ -233,20 +244,20 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         }
 
         /** server -> klien */
-        private fun reader(c: SocketChannel) {
-            val buf = ByteBuffer.allocate(MSS)
+        private fun reader(s: Socket) {
+            val buf = ByteArray(MSS)
             var reset = false
             try {
+                val ins = s.getInputStream()
                 while (!closed) {
                     waitWindow()
                     if (closed) break
-                    buf.clear()
-                    val n = c.read(buf)
+                    val n = ins.read(buf)
                     if (n < 0) break
                     if (n == 0) continue
                     lastActive = System.currentTimeMillis()
                     Stats.dlLimit.acquire(n)
-                    send(PSH or ACK, buf.array(), 0, n)
+                    send(PSH or ACK, buf, 0, n)
                     Stats.down.addAndGet(n.toLong())
                 }
             } catch (e: Exception) {
@@ -264,12 +275,13 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         }
 
         /** klien -> server */
-        private fun writer(c: SocketChannel) {
+        private fun writer(s: Socket) {
             try {
+                val os = s.getOutputStream()
                 while (!closed) {
                     val d = up.poll(1, TimeUnit.SECONDS) ?: continue
                     if (d.isEmpty()) {
-                        try { c.socket().shutdownOutput() } catch (e: Exception) { }
+                        try { s.shutdownOutput() } catch (e: Exception) { }
                         lock.withLock {
                             ackSent += 1
                             clientFin = true
@@ -279,8 +291,8 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                         continue
                     }
                     Stats.ulLimit.acquire(d.size)
-                    val bb = ByteBuffer.wrap(d)
-                    while (bb.hasRemaining()) c.write(bb)
+                    os.write(d)
+                    os.flush()
                     Stats.up.addAndGet(d.size.toLong())
                     lastActive = System.currentTimeMillis()
                     lock.withLock { ackSent += d.size }
@@ -348,7 +360,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         fun close() {
             if (!closedFlag.compareAndSet(false, true)) return
             tcp.remove(key)
-            try { ch?.close() } catch (e: Exception) { }
+            try { sock?.close() } catch (e: Exception) { }
             lock.withLock { cond.signalAll() }
             up.clear()
         }
@@ -372,6 +384,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 return
             }
             udp[key] = created
+            Stats.udpTotal.incrementAndGet()
             created.start()
             existing = created
         }

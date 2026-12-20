@@ -1,6 +1,9 @@
 package com.netlimiter.app
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -37,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var tvDown: TextView
     private lateinit var tvUp: TextView
     private lateinit var tvSpeed: TextView
+    private lateinit var tvDiag: TextView
     private lateinit var etDown: EditText
     private lateinit var etUp: EditText
     private lateinit var btn: TextView
@@ -59,6 +63,11 @@ class MainActivity : Activity() {
         etDown.setText(prefs.getLong("dl", 0).toString())
         etUp.setText(prefs.getLong("ul", 0).toString())
         applyLimits(false)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
     }
 
     override fun onResume() {
@@ -126,6 +135,10 @@ class MainActivity : Activity() {
         else "Limiter mati"
         lastDown = d
         lastUp = u
+        tvDiag.text = if (on)
+            "paket ${Stats.pkts.get()} • TCP ${Stats.tcpTotal.get()} (gagal ${Stats.tcpFail.get()}) • UDP ${Stats.udpTotal.get()}" +
+                (if (Stats.lastError.isNotEmpty()) "\n${Stats.lastError}" else "")
+        else ""
         btn.text = if (on) "MATIKAN LIMITER" else "NYALAKAN LIMITER"
         btn.background = round(if (on) red else accent, 36)
         btn.setTextColor(if (on) Color.WHITE else Color.parseColor("#04130F"))
@@ -246,6 +259,9 @@ class MainActivity : Activity() {
             "Pakai VPN lokal di perangkat ini. Data tidak dikirim ke server mana pun.",
             11f, gray
         ).apply { gravity = Gravity.CENTER }, lp(m, w, 0f, 14))
+
+        tvDiag = tv("", 10f, gray).apply { gravity = Gravity.CENTER }
+        root.addView(tvDiag, lp(m, w, 0f, 10))
 
         return ScrollView(this).apply {
             setBackgroundColor(bg)
