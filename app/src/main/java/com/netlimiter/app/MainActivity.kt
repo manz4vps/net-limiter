@@ -60,9 +60,10 @@ class MainActivity : Activity() {
         window.navigationBarColor = bg
         prefs = getSharedPreferences("cfg", MODE_PRIVATE)
         setContentView(buildUi())
-        etDown.setText(prefs.getLong("dl", 0).toString())
-        etUp.setText(prefs.getLong("ul", 0).toString())
+        etDown.setText(prefs.getString("dl_mbps", "0"))
+        etUp.setText(prefs.getString("ul_mbps", "0"))
         applyLimits(false)
+        Updater.check(this, false)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -82,12 +83,19 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------ logic
 
+    private fun parseMbps(t: String): Double =
+        (t.trim().replace(',', '.').toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+
+    private fun fmtMbps(v: Double): String =
+        if (v == Math.floor(v)) v.toLong().toString() else v.toString()
+
     private fun applyLimits(toast: Boolean) {
-        val d = (etDown.text.toString().toLongOrNull() ?: 0L).coerceAtLeast(0)
-        val u = (etUp.text.toString().toLongOrNull() ?: 0L).coerceAtLeast(0)
-        Stats.dlLimit.rate = d * 1024
-        Stats.ulLimit.rate = u * 1024
-        prefs.edit().putLong("dl", d).putLong("ul", u).apply()
+        val d = parseMbps(etDown.text.toString())
+        val u = parseMbps(etUp.text.toString())
+        // 1 Mbps = 1.000.000 bit/s = 125.000 byte/s (sama seperti Speedtest)
+        Stats.dlLimit.rate = (d * 125_000.0).toLong()
+        Stats.ulLimit.rate = (u * 125_000.0).toLong()
+        prefs.edit().putString("dl_mbps", fmtMbps(d)).putString("ul_mbps", fmtMbps(u)).apply()
         if (toast) Toast.makeText(this, "Batas diterapkan", Toast.LENGTH_SHORT).show()
     }
 
@@ -183,7 +191,7 @@ class MainActivity : Activity() {
         }
 
     private fun input(hint: String): EditText = EditText(this).apply {
-        inputType = InputType.TYPE_CLASS_NUMBER
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
         setTextColor(Color.WHITE)
         setHintTextColor(gray)
         this.hint = hint
@@ -233,10 +241,10 @@ class MainActivity : Activity() {
 
         // kartu batas
         val lim = cardBox()
-        lim.addView(tv("BATAS KECEPATAN (KB/s)", 13f, Color.WHITE, true), lp(m, w))
+        lim.addView(tv("BATAS KECEPATAN (Mbps)", 13f, Color.WHITE, true), lp(m, w))
         lim.addView(tv("Isi 0 = tanpa batas. Berlaku untuk semua aplikasi.", 11f, gray), lp(m, w, 0f, 2))
-        etDown = input("Download, contoh 500")
-        etUp = input("Upload, contoh 200")
+        etDown = input("Download, contoh 5")
+        etUp = input("Upload, contoh 2")
         lim.addView(tv("Download", 11f, gray), lp(m, w, 0f, 12))
         lim.addView(etDown, lp(m, w, 0f, 4))
         lim.addView(tv("Upload", 11f, gray), lp(m, w, 0f, 10))
@@ -264,6 +272,12 @@ class MainActivity : Activity() {
 
         tvDiag = tv("", 10f, gray).apply { gravity = Gravity.CENTER }
         root.addView(tvDiag, lp(m, w, 0f, 10))
+
+        root.addView(tv("Versi ${BuildConfig.VERSION_NAME}  •  Cek update", 12f, accent).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(10))
+            setOnClickListener { Updater.check(this@MainActivity, true) }
+        }, lp(m, w, 0f, 8))
 
         return ScrollView(this).apply {
             setBackgroundColor(bg)

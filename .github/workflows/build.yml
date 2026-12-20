@@ -1,9 +1,12 @@
-name: Build APK
+name: Build Release APK
 
 on:
   push:
-    branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -20,10 +23,47 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Siapkan keystore
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KS" ]; then
+            echo "::error::Secret KEYSTORE_BASE64 belum diisi (lihat README)"
+            exit 1
+          fi
+          echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Tentukan versi
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION_NAME=0.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: >
+          gradle assembleRelease --no-daemon
+          -PappVersionName="$VERSION_NAME"
+          -PappVersionCode=${{ github.run_number }}
+          -PgithubRepo=${{ github.repository }}
+
+      - name: Ganti nama APK
+        run: mv app/build/outputs/apk/release/*.apk NetLimiter.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NetLimiter-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: NetLimiter-release-apk
+          path: NetLimiter.apk
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: NetLimiter.apk
+          generate_release_notes: true

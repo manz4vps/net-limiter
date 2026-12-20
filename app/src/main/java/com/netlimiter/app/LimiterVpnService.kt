@@ -49,7 +49,7 @@ class LimiterVpnService : VpnService() {
 
     private fun startVpn() {
         if (running) return
-        val pfd = Builder()
+        val builder = Builder()
             .setSession("Net Limiter")
             .setMtu(1400)
             .addAddress("10.99.99.2", 32)
@@ -57,7 +57,9 @@ class LimiterVpnService : VpnService() {
             .addDnsServer("8.8.8.8")
             .addDnsServer("1.1.1.1")
             .setBlocking(true)
-            .establish() ?: return
+        // Cek/unduh update dari app ini sendiri tidak ikut dibatasi
+        try { builder.addDisallowedApplication(packageName) } catch (e: Exception) { }
+        val pfd = builder.establish() ?: return
         tun = pfd
         Stats.reset()
         lastD = 0
