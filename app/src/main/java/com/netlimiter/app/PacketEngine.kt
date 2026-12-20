@@ -42,8 +42,15 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
     private val tcp = ConcurrentHashMap<String, TcpConn>()
     private val udp = ConcurrentHashMap<String, UdpFlow>()
 
+    private class Seg(val seq: Int, val data: ByteArray, val fin: Boolean) {
+        @Volatile
+        var sentAt = System.currentTimeMillis()
+        val end: Int get() = seq + data.size + (if (fin) 1 else 0)
+    }
+
     @Volatile
     private var alive = false
+    private var retransThread: Thread? = null
     private var readThread: Thread? = null
     private var sweepThread: Thread? = null
 
@@ -51,12 +58,14 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         alive = true
         readThread = Thread({ readLoop() }, "tun-reader").also { it.start() }
         sweepThread = Thread({ sweepLoop() }, "sweeper").also { it.start() }
+        retransThread = Thread({ retransLoop() }, "retrans").also { it.start() }
     }
 
     fun stop() {
         alive = false
         readThread?.interrupt()
         sweepThread?.interrupt()
+        retransThread?.interrupt()
         tcp.values.forEach { it.close() }
         udp.values.forEach { it.close() }
         pool.shutdownNow()
@@ -94,6 +103,20 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 handle(buf, n)
             } catch (e: Exception) {
                 Stats.lastError = "handle: ${e.javaClass.simpleName} ${e.message}"
+            }
+        }
+    }
+
+    private fun retransLoop() {
+        while (alive) {
+            try {
+                Thread.sleep(100)
+            } catch (e: InterruptedException) {
+                break
+            }
+            val now = System.currentTimeMillis()
+            tcp.values.forEach {
+                try { it.checkRetransmit(now) } catch (e: Exception) { }
             }
         }
     }
@@ -149,6 +172,8 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 Stats.tcpTotal.incrementAndGet()
                 tcp[key] = c
                 pool.execute { c.open() }
+            } else {
+                tcp[key]?.onSyn()
             }
             return
         }
@@ -183,6 +208,11 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private var cWin = 65535
         private var clientFin = false
         private var finSent = false
+        private val unacked = java.util.ArrayDeque<Seg>()
+        private var rto = 300L
+        private var dupAcks = 0
+        private var synSeq = 0
+        private var synAckSent = false
         private val up = LinkedBlockingQueue<ByteArray>()
         private val closedFlag = AtomicBoolean(false)
         private var sock: Socket? = null
@@ -194,8 +224,13 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private fun send(flags: Int, data: ByteArray?, off: Int, len: Int, mss: Boolean = false) {
             lock.withLock {
                 val p = Pkt.tcp(sIp, cIp, sPort, cPort, sndNext, ackSent, flags, data, off, len, mss)
-                if ((flags and SYN) != 0 || (flags and FIN) != 0) sndNext += 1
+                val seq = sndNext
+                val isFin = (flags and FIN) != 0
+                if ((flags and SYN) != 0 || isFin) sndNext += 1
                 sndNext += len
+                if (len > 0 || isFin) {
+                    unacked.addLast(Seg(seq, if (len > 0) data!!.copyOfRange(off, off + len) else EMPTY, isFin))
+                }
                 writeTun(p)
             }
         }
@@ -227,6 +262,10 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 try { s.close() } catch (e: Exception) { }
                 return
             }
+            lock.withLock {
+                synSeq = sndNext
+                synAckSent = true
+            }
             send(SYN or ACK, null, 0, 0, true)
             pool.execute { reader(s) }
             pool.execute { writer(s) }
@@ -236,7 +275,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
             lock.withLock {
                 while (!closed) {
                     val inflight = sndNext - sndUna
-                    val win = minOf(cWin, 65535)
+                    val win = minOf(cWin, 32768)
                     if (inflight <= 0 || inflight + MSS <= win) break
                     cond.await(300, TimeUnit.MILLISECONDS)
                 }
@@ -314,7 +353,14 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
             }
             if ((flags and ACK) != 0) {
                 lock.withLock {
-                    if ((ack - sndUna) > 0 && (ack - sndNext) <= 0) sndUna = ack
+                    if ((ack - sndUna) > 0 && (ack - sndNext) <= 0) {
+                        sndUna = ack
+                        while (unacked.isNotEmpty() && (unacked.peekFirst().end - ack) <= 0) unacked.pollFirst()
+                        dupAcks = 0
+                        rto = 300L
+                    } else if (ack == sndUna && plen == 0 && (flags and (FIN or SYN)) == 0 && unacked.isNotEmpty()) {
+                        if (++dupAcks == 3) retransmitFirst()
+                    }
                     cWin = win
                     cond.signalAll()
                 }
@@ -346,10 +392,38 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                         up.add(EMPTY)
                     }
                 } else {
+                    Stats.ooo.incrementAndGet()
                     sendAck() // duplikat / out-of-order: minta kirim ulang
                 }
             }
             checkDone()
+        }
+
+        fun onSyn() {
+            lock.withLock {
+                if (synAckSent && sndUna == synSeq) {
+                    writeTun(Pkt.tcp(sIp, cIp, sPort, cPort, synSeq, ackSent, SYN or ACK, null, 0, 0, true))
+                }
+            }
+        }
+
+        private fun retransmitFirst() {
+            val sg = unacked.peekFirst() ?: return
+            sg.sentAt = System.currentTimeMillis()
+            Stats.retrans.incrementAndGet()
+            val fl = if (sg.fin) (FIN or ACK) else (PSH or ACK)
+            writeTun(Pkt.tcp(sIp, cIp, sPort, cPort, sg.seq, ackSent, fl, sg.data, 0, sg.data.size, false))
+        }
+
+        fun checkRetransmit(now: Long) {
+            if (closed) return
+            lock.withLock {
+                val sg = unacked.peekFirst() ?: return
+                if (now - sg.sentAt >= rto) {
+                    retransmitFirst()
+                    rto = minOf(rto * 2, 4000L)
+                }
+            }
         }
 
         private fun checkDone() {

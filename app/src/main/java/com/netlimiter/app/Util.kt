@@ -56,6 +56,8 @@ object Stats {
     val tcpTotal = AtomicLong(0)
     val tcpFail = AtomicLong(0)
     val udpTotal = AtomicLong(0)
+    val retrans = AtomicLong(0)
+    val ooo = AtomicLong(0)
     @Volatile
     var lastError = ""
     @Volatile
@@ -70,6 +72,8 @@ object Stats {
         tcpTotal.set(0)
         tcpFail.set(0)
         udpTotal.set(0)
+        retrans.set(0)
+        ooo.set(0)
         lastError = ""
         startTime = System.currentTimeMillis()
     }
