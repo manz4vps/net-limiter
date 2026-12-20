@@ -1,0 +1,443 @@
+package com.netlimiter.app
+
+import android.net.VpnService
+import android.os.ParcelFileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.SocketChannel
+import java.util.Random
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * Relay TCP/UDP userspace: baca paket IP dari TUN, buka socket asli (di-protect
+ * supaya tidak loop ke VPN), lalu tulis balasan kembali ke TUN.
+ */
+class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
+
+    companion object {
+        const val MSS = 1360
+        private const val FIN = 1
+        private const val SYN = 2
+        private const val RST = 4
+        private const val PSH = 8
+        private const val ACK = 16
+        private val EMPTY = ByteArray(0)
+    }
+
+    private val input = FileInputStream(tun.fileDescriptor)
+    private val output = FileOutputStream(tun.fileDescriptor)
+    private val pool = Executors.newCachedThreadPool()
+    private val tcp = ConcurrentHashMap<String, TcpConn>()
+    private val udp = ConcurrentHashMap<String, UdpFlow>()
+
+    @Volatile
+    private var alive = false
+    private var readThread: Thread? = null
+    private var sweepThread: Thread? = null
+
+    fun start() {
+        alive = true
+        readThread = Thread({ readLoop() }, "tun-reader").also { it.start() }
+        sweepThread = Thread({ sweepLoop() }, "sweeper").also { it.start() }
+    }
+
+    fun stop() {
+        alive = false
+        readThread?.interrupt()
+        sweepThread?.interrupt()
+        tcp.values.forEach { it.close() }
+        udp.values.forEach { it.close() }
+        pool.shutdownNow()
+    }
+
+    private fun writeTun(p: ByteArray) {
+        synchronized(output) {
+            try {
+                output.write(p)
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun ipStr(b: ByteArray) = b.joinToString(".") { (it.toInt() and 0xFF).toString() }
+
+    private fun readLoop() {
+        val buf = ByteArray(32767)
+        while (alive) {
+            val n = try {
+                input.read(buf)
+            } catch (e: Exception) {
+                break
+            }
+            if (n < 0) break
+            if (n < 20) continue
+            try {
+                handle(buf, n)
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun sweepLoop() {
+        while (alive) {
+            try {
+                Thread.sleep(30_000)
+            } catch (e: InterruptedException) {
+                break
+            }
+            val now = System.currentTimeMillis()
+            tcp.values.forEach { if (now - it.lastActive > 10 * 60_000L) it.close() }
+            udp.values.forEach { if (now - it.lastActive > 2 * 60_000L) it.close() }
+        }
+    }
+
+    private fun handle(b: ByteArray, n: Int) {
+        if ((b[0].toInt() shr 4) != 4) return
+        val ihl = (b[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || n < ihl) return
+        val total = Pkt.u16(b, 2)
+        val len = if (total in ihl..n) total else n
+        if ((Pkt.u16(b, 6) and 0x3FFF) != 0) return // fragmen: dilewati
+        val proto = b[9].toInt() and 0xFF
+        val src = b.copyOfRange(12, 16)
+        val dst = b.copyOfRange(16, 20)
+        when (proto) {
+            6 -> handleTcp(b, ihl, len, src, dst)
+            17 -> handleUdp(b, ihl, len, src, dst)
+        }
+    }
+
+    // ---------------------------------------------------------------- TCP
+
+    private fun handleTcp(b: ByteArray, o: Int, len: Int, src: ByteArray, dst: ByteArray) {
+        if (len < o + 20) return
+        val sp = Pkt.u16(b, o)
+        val dp = Pkt.u16(b, o + 2)
+        val seq = Pkt.i32(b, o + 4)
+        val ack = Pkt.i32(b, o + 8)
+        val doff = ((b[o + 12].toInt() and 0xF0) shr 4) * 4
+        val flags = b[o + 13].toInt() and 0x3F
+        val win = Pkt.u16(b, o + 14)
+        val pOff = o + doff
+        val plen = len - pOff
+        if (doff < 20 || plen < 0) return
+        val key = "$sp>${ipStr(dst)}:$dp"
+
+        if ((flags and SYN) != 0 && (flags and ACK) == 0) {
+            if (!tcp.containsKey(key)) {
+                val c = TcpConn(key, src, sp, dst, dp, seq)
+                tcp[key] = c
+                pool.execute { c.open() }
+            }
+            return
+        }
+        val c = tcp[key]
+        if (c == null) {
+            if ((flags and RST) == 0) {
+                val p = if ((flags and ACK) != 0) {
+                    Pkt.tcp(dst, src, dp, sp, ack, 0, RST, null, 0, 0, false)
+                } else {
+                    val a = seq + plen + (if ((flags and SYN) != 0) 1 else 0) + (if ((flags and FIN) != 0) 1 else 0)
+                    Pkt.tcp(dst, src, dp, sp, 0, a, RST or ACK, null, 0, 0, false)
+                }
+                writeTun(p)
+            }
+            return
+        }
+        c.onPacket(seq, ack, flags, win, b, pOff, plen)
+    }
+
+    inner class TcpConn(
+        private val key: String,
+        private val cIp: ByteArray, private val cPort: Int,
+        private val sIp: ByteArray, private val sPort: Int,
+        isn: Int
+    ) {
+        private val lock = ReentrantLock()
+        private val cond = lock.newCondition()
+        private var rcvNext = isn + 1       // seq berikut yang diharapkan dari klien
+        private var ackSent = isn + 1       // yang sudah kita ACK (setelah data masuk ke socket)
+        private var sndNext = Random().nextInt()
+        private var sndUna = sndNext
+        private var cWin = 65535
+        private var clientFin = false
+        private var finSent = false
+        private val up = LinkedBlockingQueue<ByteArray>()
+        private val closedFlag = AtomicBoolean(false)
+        private var ch: SocketChannel? = null
+
+        @Volatile
+        var lastActive = System.currentTimeMillis()
+        private val closed get() = closedFlag.get()
+
+        private fun send(flags: Int, data: ByteArray?, off: Int, len: Int, mss: Boolean = false) {
+            lock.withLock {
+                val p = Pkt.tcp(sIp, cIp, sPort, cPort, sndNext, ackSent, flags, data, off, len, mss)
+                if ((flags and SYN) != 0 || (flags and FIN) != 0) sndNext += 1
+                sndNext += len
+                writeTun(p)
+            }
+        }
+
+        private fun sendAck() = send(ACK, null, 0, 0)
+
+        fun open() {
+            val c = try {
+                val x = SocketChannel.open()
+                try {
+                    if (!vpn.protect(x.socket())) throw IOException("protect gagal")
+                    x.socket().connect(InetSocketAddress(InetAddress.getByAddress(sIp), sPort), 8000)
+                    x.socket().tcpNoDelay = true
+                } catch (e: Exception) {
+                    try { x.close() } catch (e2: Exception) { }
+                    throw e
+                }
+                x
+            } catch (e: Exception) {
+                send(RST or ACK, null, 0, 0)
+                close()
+                return
+            }
+            ch = c
+            if (closed) {
+                try { c.close() } catch (e: Exception) { }
+                return
+            }
+            send(SYN or ACK, null, 0, 0, true)
+            pool.execute { reader(c) }
+            pool.execute { writer(c) }
+        }
+
+        private fun waitWindow() {
+            lock.withLock {
+                while (!closed) {
+                    val inflight = sndNext - sndUna
+                    val win = minOf(cWin, 65535)
+                    if (inflight <= 0 || inflight + MSS <= win) break
+                    cond.await(300, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+
+        /** server -> klien */
+        private fun reader(c: SocketChannel) {
+            val buf = ByteBuffer.allocate(MSS)
+            var reset = false
+            try {
+                while (!closed) {
+                    waitWindow()
+                    if (closed) break
+                    buf.clear()
+                    val n = c.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    lastActive = System.currentTimeMillis()
+                    Stats.dlLimit.acquire(n)
+                    send(PSH or ACK, buf.array(), 0, n)
+                    Stats.down.addAndGet(n.toLong())
+                }
+            } catch (e: Exception) {
+                reset = true
+            }
+            if (closed) return
+            if (reset) {
+                send(RST or ACK, null, 0, 0)
+                close()
+                return
+            }
+            send(FIN or ACK, null, 0, 0)
+            lock.withLock { finSent = true }
+            checkDone()
+        }
+
+        /** klien -> server */
+        private fun writer(c: SocketChannel) {
+            try {
+                while (!closed) {
+                    val d = up.poll(1, TimeUnit.SECONDS) ?: continue
+                    if (d.isEmpty()) {
+                        try { c.socket().shutdownOutput() } catch (e: Exception) { }
+                        lock.withLock {
+                            ackSent += 1
+                            clientFin = true
+                        }
+                        sendAck()
+                        checkDone()
+                        continue
+                    }
+                    Stats.ulLimit.acquire(d.size)
+                    val bb = ByteBuffer.wrap(d)
+                    while (bb.hasRemaining()) c.write(bb)
+                    Stats.up.addAndGet(d.size.toLong())
+                    lastActive = System.currentTimeMillis()
+                    lock.withLock { ackSent += d.size }
+                    sendAck()
+                }
+            } catch (e: Exception) {
+                if (!closed) {
+                    send(RST or ACK, null, 0, 0)
+                    close()
+                }
+            }
+        }
+
+        fun onPacket(seq: Int, ack: Int, flags: Int, win: Int, b: ByteArray, off: Int, plen: Int) {
+            lastActive = System.currentTimeMillis()
+            if ((flags and RST) != 0) {
+                close()
+                return
+            }
+            if ((flags and ACK) != 0) {
+                lock.withLock {
+                    if ((ack - sndUna) > 0 && (ack - sndNext) <= 0) sndUna = ack
+                    cWin = win
+                    cond.signalAll()
+                }
+            }
+            val fin = (flags and FIN) != 0
+            if (plen > 0 || fin) {
+                var s = seq
+                var o = off
+                var l = plen
+                val rn = rcvNext
+                var accept = false
+                if (s == rn) {
+                    accept = true
+                } else if ((s - rn) < 0) {
+                    val skip = rn - s
+                    if (skip < l) {
+                        s = rn; o += skip; l -= skip; accept = true
+                    } else if (skip == l && fin) {
+                        s = rn; l = 0; accept = true
+                    }
+                }
+                if (accept) {
+                    if (l > 0) {
+                        up.add(b.copyOfRange(o, o + l))
+                        rcvNext += l
+                    }
+                    if (fin) {
+                        rcvNext += 1
+                        up.add(EMPTY)
+                    }
+                } else {
+                    sendAck() // duplikat / out-of-order: minta kirim ulang
+                }
+            }
+            checkDone()
+        }
+
+        private fun checkDone() {
+            val done = lock.withLock { finSent && clientFin && sndUna == sndNext }
+            if (done) close()
+        }
+
+        fun close() {
+            if (!closedFlag.compareAndSet(false, true)) return
+            tcp.remove(key)
+            try { ch?.close() } catch (e: Exception) { }
+            lock.withLock { cond.signalAll() }
+            up.clear()
+        }
+    }
+
+    // ---------------------------------------------------------------- UDP
+
+    private fun handleUdp(b: ByteArray, o: Int, len: Int, src: ByteArray, dst: ByteArray) {
+        if (len < o + 8) return
+        val sp = Pkt.u16(b, o)
+        val dp = Pkt.u16(b, o + 2)
+        val ulen = Pkt.u16(b, o + 4)
+        val plen = minOf(ulen, len - o) - 8
+        if (plen < 0) return
+        val key = "$sp>${ipStr(dst)}:$dp"
+        var existing = udp[key]
+        if (existing == null || existing.isClosed) {
+            val created = try {
+                UdpFlow(key, src, sp, dst, dp)
+            } catch (e: Exception) {
+                return
+            }
+            udp[key] = created
+            created.start()
+            existing = created
+        }
+        existing.send(b, o + 8, plen)
+    }
+
+    inner class UdpFlow(
+        private val key: String,
+        private val cIp: ByteArray, private val cPort: Int,
+        private val sIp: ByteArray, private val sPort: Int
+    ) {
+        private val sock = DatagramSocket()
+        private val closedFlag = AtomicBoolean(false)
+        val isClosed get() = closedFlag.get()
+
+        @Volatile
+        var lastActive = System.currentTimeMillis()
+
+        init {
+            try {
+                if (!vpn.protect(sock)) throw IOException("protect gagal")
+                sock.connect(InetAddress.getByAddress(sIp), sPort)
+                sock.soTimeout = if (sPort == 53) 10_000 else 60_000
+            } catch (e: Exception) {
+                sock.close()
+                throw e
+            }
+        }
+
+        fun start() {
+            pool.execute { recvLoop() }
+        }
+
+        fun send(b: ByteArray, off: Int, len: Int) {
+            if (sPort != 53 && !Stats.ulLimit.tryAcquire(len, 300_000_000L)) return // DNS tidak dibatasi
+            try {
+                sock.send(DatagramPacket(b.copyOfRange(off, off + len), len))
+                Stats.up.addAndGet(len.toLong())
+                lastActive = System.currentTimeMillis()
+            } catch (e: Exception) {
+            }
+        }
+
+        private fun recvLoop() {
+            val buf = ByteArray(4096)
+            while (!isClosed) {
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    sock.receive(dp)
+                } catch (e: SocketTimeoutException) {
+                    break
+                } catch (e: Exception) {
+                    break
+                }
+                if (sPort != 53) Stats.dlLimit.acquire(dp.length)
+                writeTun(Pkt.udp(sIp, cIp, sPort, cPort, buf, 0, dp.length))
+                Stats.down.addAndGet(dp.length.toLong())
+                lastActive = System.currentTimeMillis()
+            }
+            close()
+        }
+
+        fun close() {
+            if (!closedFlag.compareAndSet(false, true)) return
+            udp.remove(key)
+            try { sock.close() } catch (e: Exception) { }
+        }
+    }
+}
