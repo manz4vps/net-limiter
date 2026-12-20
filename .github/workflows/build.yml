@@ -2,7 +2,8 @@ name: Build Release APK
 
 on:
   push:
-    tags: [ 'v*' ]
+    branches: [ main, master ]
+    paths-ignore: [ '**.md' ]
   workflow_dispatch:
 
 permissions:
@@ -36,11 +37,8 @@ jobs:
 
       - name: Tentukan versi
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-          else
-            echo "VERSION_NAME=0.0.${{ github.run_number }}" >> "$GITHUB_ENV"
-          fi
+          # Ubah "1.0" kalau mau naik versi besar (mis. 2.0). Angka belakang otomatis naik tiap build.
+          echo "VERSION_NAME=1.0.${{ github.run_number }}" >> "$GITHUB_ENV"
 
       - name: Build release APK
         env:
@@ -62,8 +60,10 @@ jobs:
           path: NetLimiter.apk
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: Net Limiter ${{ env.VERSION_NAME }}
+          target_commitish: ${{ github.sha }}
           files: NetLimiter.apk
           generate_release_notes: true

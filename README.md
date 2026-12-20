@@ -14,10 +14,10 @@ VPN lokal Android: semua aplikasi, TCP + UDP, hitung data, batas kecepatan (Mbps
    `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` (netlimiter), `KEY_PASSWORD`.
 4. Repo harus **public** supaya app bisa cek update tanpa login.
 
-## Rilis versi baru
+## Rilis versi baru (otomatis)
 
-    git tag v1.1
-    git push origin v1.1
+Cukup push ke branch `main`. Actions akan build APK release bertanda tangan, memberi versi
+`1.0.<nomor build>`, dan mempublikasikannya di tab Releases. App yang terpasang akan
+menawarkan update saat dibuka (atau lewat "Cek update").
 
-Actions akan build APK release bertanda tangan dan mempublikasikannya di tab Releases.
-App yang terpasang akan menawarkan update saat dibuka (atau lewat "Cek update").
+Untuk naik versi besar, ubah `1.0` di langkah "Tentukan versi" pada `.github/workflows/build.yml`.
