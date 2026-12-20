@@ -58,6 +58,11 @@ object Stats {
     val udpTotal = AtomicLong(0)
     val retrans = AtomicLong(0)
     val ooo = AtomicLong(0)
+    val connMs = AtomicLong(0)
+    val connN = AtomicLong(0)
+    val dnsMs = AtomicLong(0)
+    val dnsN = AtomicLong(0)
+    val active = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile
     var lastError = ""
     @Volatile
@@ -74,6 +79,11 @@ object Stats {
         udpTotal.set(0)
         retrans.set(0)
         ooo.set(0)
+        connMs.set(0)
+        connN.set(0)
+        dnsMs.set(0)
+        dnsN.set(0)
+        active.set(0)
         lastError = ""
         startTime = System.currentTimeMillis()
     }

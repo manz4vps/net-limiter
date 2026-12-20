@@ -136,7 +136,9 @@ class MainActivity : Activity() {
         lastDown = d
         lastUp = u
         tvDiag.text = if (on)
-            "paket ${Stats.pkts.get()} • TCP ${Stats.tcpTotal.get()} (gagal ${Stats.tcpFail.get()}) • UDP ${Stats.udpTotal.get()}\nrtx ${Stats.retrans.get()} • ooo ${Stats.ooo.get()}" +
+            "paket ${Stats.pkts.get()} • TCP ${Stats.tcpTotal.get()} (gagal ${Stats.tcpFail.get()}) • aktif ${Stats.active.get()} • UDP ${Stats.udpTotal.get()}\nrtx ${Stats.retrans.get()} • ooo ${Stats.ooo.get()}" +
+                "\nkonek ${if (Stats.connN.get() > 0) Stats.connMs.get() / Stats.connN.get() else 0} ms" +
+                " • dns ${if (Stats.dnsN.get() > 0) Stats.dnsMs.get() / Stats.dnsN.get() else 0} ms" +
                 (if (Stats.lastError.isNotEmpty()) "\n${Stats.lastError}" else "")
         else ""
         btn.text = if (on) "MATIKAN LIMITER" else "NYALAKAN LIMITER"

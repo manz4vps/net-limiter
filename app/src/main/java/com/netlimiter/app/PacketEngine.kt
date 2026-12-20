@@ -38,7 +38,19 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
 
     private val input = FileInputStream(tun.fileDescriptor)
     private val output = FileOutputStream(tun.fileDescriptor)
-    private val pool = Executors.newCachedThreadPool()
+    private fun boost() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+        } catch (e: Exception) {
+        }
+    }
+
+    private val pool = Executors.newCachedThreadPool { r ->
+        Thread({
+            boost()
+            r.run()
+        }, "relay")
+    }
     private val tcp = ConcurrentHashMap<String, TcpConn>()
     private val udp = ConcurrentHashMap<String, UdpFlow>()
 
@@ -83,6 +95,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
     private fun ipStr(b: ByteArray) = b.joinToString(".") { (it.toInt() and 0xFF).toString() }
 
     private fun readLoop() {
+        boost()
         val buf = ByteArray(32767)
         var errors = 0
         while (alive) {
@@ -108,6 +121,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
     }
 
     private fun retransLoop() {
+        boost()
         while (alive) {
             try {
                 Thread.sleep(100)
@@ -217,6 +231,10 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private val closedFlag = AtomicBoolean(false)
         private var sock: Socket? = null
 
+        init {
+            Stats.active.incrementAndGet()
+        }
+
         @Volatile
         var lastActive = System.currentTimeMillis()
         private val closed get() = closedFlag.get()
@@ -238,6 +256,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         private fun sendAck() = send(ACK, null, 0, 0)
 
         fun open() {
+            val t0 = System.nanoTime()
             val s = try {
                 val x = Socket()
                 try {
@@ -257,6 +276,8 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 close()
                 return
             }
+            Stats.connMs.addAndGet((System.nanoTime() - t0) / 1_000_000L)
+            Stats.connN.incrementAndGet()
             sock = s
             if (closed) {
                 try { s.close() } catch (e: Exception) { }
@@ -433,6 +454,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
 
         fun close() {
             if (!closedFlag.compareAndSet(false, true)) return
+            Stats.active.decrementAndGet()
             tcp.remove(key)
             try { sock?.close() } catch (e: Exception) { }
             lock.withLock { cond.signalAll() }
@@ -477,6 +499,9 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         @Volatile
         var lastActive = System.currentTimeMillis()
 
+        @Volatile
+        private var lastSendNs = 0L
+
         init {
             try {
                 if (!vpn.protect(sock)) throw IOException("protect gagal")
@@ -495,6 +520,7 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
         fun send(b: ByteArray, off: Int, len: Int) {
             if (sPort != 53 && !Stats.ulLimit.tryAcquire(len, 300_000_000L)) return // DNS tidak dibatasi
             try {
+                if (sPort == 53) lastSendNs = System.nanoTime()
                 sock.send(DatagramPacket(b.copyOfRange(off, off + len), len))
                 Stats.up.addAndGet(len.toLong())
                 lastActive = System.currentTimeMillis()
@@ -513,7 +539,16 @@ class PacketEngine(private val vpn: VpnService, tun: ParcelFileDescriptor) {
                 } catch (e: Exception) {
                     break
                 }
-                if (sPort != 53) Stats.dlLimit.acquire(dp.length)
+                if (sPort == 53) {
+                    val t = lastSendNs
+                    if (t != 0L) {
+                        Stats.dnsMs.addAndGet((System.nanoTime() - t) / 1_000_000L)
+                        Stats.dnsN.incrementAndGet()
+                        lastSendNs = 0L
+                    }
+                } else {
+                    Stats.dlLimit.acquire(dp.length)
+                }
                 writeTun(Pkt.udp(sIp, cIp, sPort, cPort, buf, 0, dp.length))
                 Stats.down.addAndGet(dp.length.toLong())
                 lastActive = System.currentTimeMillis()

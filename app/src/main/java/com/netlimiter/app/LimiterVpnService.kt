@@ -65,7 +65,11 @@ class LimiterVpnService : VpnService() {
         running = true
         engine = PacketEngine(this, pfd).also { it.start() }
         createChannel()
-        updateNotification()
+        try {
+            startForeground(NOTIF_ID, buildNotification())
+        } catch (e: Exception) {
+            updateNotification()
+        }
         handler.postDelayed(ticker, 1000)
     }
 
@@ -77,6 +81,7 @@ class LimiterVpnService : VpnService() {
         engine = null
         try { tun?.close() } catch (e: Exception) { }
         tun = null
+        try { stopForeground(true) } catch (e: Exception) { }
         if (was) {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
         }
@@ -92,7 +97,7 @@ class LimiterVpnService : VpnService() {
         }
     }
 
-    private fun updateNotification() {
+    private fun buildNotification(): Notification {
         val d = Stats.down.get()
         val u = Stats.up.get()
         val sd = maxOf(0L, d - lastD)
@@ -124,7 +129,11 @@ class LimiterVpnService : VpnService() {
                 ).build()
             )
         if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_LOW)
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, b.build())
+        return b.build()
+    }
+
+    private fun updateNotification() {
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, buildNotification())
     }
 
     override fun onRevoke() {
