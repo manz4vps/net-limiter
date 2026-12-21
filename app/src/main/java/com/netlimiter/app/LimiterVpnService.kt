@@ -29,10 +29,16 @@ class LimiterVpnService : VpnService() {
     private val handler = Handler(Looper.getMainLooper())
     private var lastD = 0L
     private var lastU = 0L
+    private var pingThread: Thread? = null
+    private var pingOk = true
+    private var lastLoggedErr = ""
+    private var lastSummary = 0L
 
     private val ticker = object : Runnable {
         override fun run() {
             if (!running) return
+            MonthlyUsage.sample()
+            logTick()
             updateNotification()
             handler.postDelayed(this, 1000)
         }
@@ -61,11 +67,19 @@ class LimiterVpnService : VpnService() {
         try { builder.addDisallowedApplication(packageName) } catch (e: Exception) { }
         val pfd = builder.establish() ?: return
         tun = pfd
+        MonthlyUsage.init(this)
+        MonthlyUsage.sample(true) // simpan sisa sesi sebelumnya
         Stats.reset()
+        MonthlyUsage.rebase()
         lastD = 0
         lastU = 0
         running = true
+        lastLoggedErr = ""
+        lastSummary = System.currentTimeMillis()
+        pingOk = true
+        LogBuf.i("VPN", "Limiter dinyalakan  \u2022  batas \u2193 ${limitText(Stats.dlLimit.rate)}  \u2191 ${limitText(Stats.ulLimit.rate)}")
         engine = PacketEngine(this, pfd).also { it.start() }
+        startPing()
         createChannel()
         try {
             startForeground(NOTIF_ID, buildNotification())
@@ -77,6 +91,19 @@ class LimiterVpnService : VpnService() {
 
     private fun stopVpn() {
         val was = running
+        MonthlyUsage.sample(true)
+        if (was) {
+            val secs = (System.currentTimeMillis() - Stats.startTime) / 1000
+            LogBuf.i(
+                "VPN",
+                "Limiter dimatikan  \u2022  sesi %02d:%02d:%02d  \u2022  \u2193 %s  \u2191 %s".format(
+                    secs / 3600, (secs / 60) % 60, secs % 60,
+                    Fmt.bytes(Stats.down.get()), Fmt.bytes(Stats.up.get())
+                )
+            )
+        }
+        pingThread?.interrupt()
+        pingThread = null
         running = false
         handler.removeCallbacks(ticker)
         engine?.stop()
@@ -88,6 +115,73 @@ class LimiterVpnService : VpnService() {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
         }
         stopSelf()
+    }
+
+    private fun limitText(rate: Long): String =
+        if (rate <= 0) "tanpa batas" else {
+            val v = Math.round(rate * 8 / 10_000.0) / 100.0
+            (if (v == Math.floor(v)) v.toLong().toString() else v.toString()) + " Mbps"
+        }
+
+    /** Dipanggil tiap detik: catat error baru dan ringkasan tiap 30 detik. */
+    private fun logTick() {
+        val err = Stats.lastError
+        if (err.isNotEmpty() && err != lastLoggedErr) {
+            lastLoggedErr = err
+            LogBuf.e("Jaringan", err)
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastSummary >= 30_000) {
+            lastSummary = now
+            val ping = Stats.pingMs
+            val pingTxt = when {
+                ping >= 0 -> "$ping ms"
+                ping == -1L -> "timeout"
+                else -> "-"
+            }
+            LogBuf.i(
+                "Statistik",
+                "\u2193 ${Fmt.bytes(Stats.down.get())}  \u2191 ${Fmt.bytes(Stats.up.get())}  \u2022  TCP ${Stats.tcpTotal.get()} (gagal ${Stats.tcpFail.get()})  \u2022  aktif ${Stats.active.get()}  \u2022  UDP ${Stats.udpTotal.get()}  \u2022  rtx ${Stats.retrans.get()}  \u2022  ping $pingTxt"
+            )
+        }
+    }
+
+    /** Ukur ping (waktu koneksi TCP ke 1.1.1.1 / 8.8.8.8) tiap 3 detik. App ini di luar VPN, jadi ini ping jaringan asli. */
+    private fun startPing() {
+        pingThread?.interrupt()
+        val t = Thread {
+            val hosts = arrayOf("1.1.1.1", "8.8.8.8")
+            while (running) {
+                var ms = -1L
+                for (h in hosts) {
+                    try {
+                        java.net.Socket().use { sock ->
+                            val t0 = System.nanoTime()
+                            sock.connect(java.net.InetSocketAddress(h, 443), 2500)
+                            ms = (System.nanoTime() - t0) / 1_000_000
+                        }
+                    } catch (e: Exception) {
+                    }
+                    if (ms >= 0) break
+                }
+                Stats.pingMs = ms
+                if (ms < 0 && pingOk) {
+                    pingOk = false
+                    LogBuf.w("Ping", "Timeout ke 1.1.1.1 dan 8.8.8.8")
+                } else if (ms >= 0 && !pingOk) {
+                    pingOk = true
+                    LogBuf.i("Ping", "Koneksi pulih ($ms ms)")
+                }
+                try {
+                    Thread.sleep(3000)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }
+        t.isDaemon = true
+        t.start()
+        pingThread = t
     }
 
     private fun createChannel() {
@@ -117,10 +211,21 @@ class LimiterVpnService : VpnService() {
             Intent(this, LimiterVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val ping = Stats.pingMs
+        val pingTxt = when {
+            ping >= 0 -> "$ping ms"
+            ping == -1L -> "timeout"
+            else -> "mengukur..."
+        }
+        val mu = MonthlyUsage.get()
+        val big = "Ping $pingTxt\n\u2193 ${Fmt.bytes(sd)}/s   \u2191 ${Fmt.bytes(su)}/s\n" +
+            "Sesi ${Fmt.bytes(d + u)}  \u2022  Bulan ini ${Fmt.bytes(mu.down + mu.up)}"
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
         b.setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("↓ ${Fmt.bytes(sd)}/s    ↑ ${Fmt.bytes(su)}/s")
-            .setContentText("Net Limiter aktif • Total ${Fmt.bytes(d + u)}")
+            .setContentTitle("Terhubung  \u2022  Ping $pingTxt")
+            .setContentText("\u2193 ${Fmt.bytes(sd)}/s   \u2191 ${Fmt.bytes(su)}/s   \u2022   Sesi ${Fmt.bytes(d + u)}")
+            .setStyle(Notification.BigTextStyle().bigText(big))
+            .setColor(0xFF2EE6C5.toInt())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -139,6 +244,7 @@ class LimiterVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        LogBuf.w("VPN", "Izin VPN dicabut oleh sistem")
         stopVpn()
         super.onRevoke()
     }
